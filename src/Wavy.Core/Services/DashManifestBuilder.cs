@@ -38,6 +38,21 @@ public sealed class DashManifestBuilder
             : null;
     }
 
+    public string? TryBuild(string url, byte[] header, long? totalBytes)
+    {
+        if (string.IsNullOrWhiteSpace(url) || header.Length == 0)
+            return null;
+
+        try
+        {
+            return Parse(header) is { } layout ? BuildManifest(url, layout, totalBytes) : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static async Task<(byte[] Header, long? TotalBytes)> ReadHeaderAsync(string url, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);

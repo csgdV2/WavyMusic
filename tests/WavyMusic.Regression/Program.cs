@@ -190,7 +190,7 @@ try
     Check(analysisCache.SavedAnalysisReads == 1, "a new playback session reuses saved loudness analysis");
     settings.EqualizerBands[5] = -6;
     using (var changedEq = await persistedProcessor.OpenAudioAsync(source)) { }
-    Check(analysisCache.SavedAnalysisReads == 1, "changing EQ invalidates saved analysis");
+    Check(analysisCache.SavedAnalysisReads == 1, "changing EQ keeps the existing loudness analysis because EQ is applied live");
     settings.EqualizerBands = new double[10];
     using var cancelled = new CancellationTokenSource(); cancelled.Cancel();
     try { await processor.OpenAudioAsync(source, cancelled.Token); throw new Exception("Cancellation was ignored"); }

@@ -1,5 +1,5 @@
 #define AppName "Wavy"
-#define AppVersion "2.1"
+#define AppVersion "2.2"
 #define AppExe "Wavy.exe"
 #define AppPublisher "csgd"
 #ifndef AppSource

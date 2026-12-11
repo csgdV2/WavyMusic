@@ -11,6 +11,8 @@ public sealed class YouTubeStreamClient
 {
     private const string Endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 
+    public const int HeaderBytes = 16 * 1024;
+
     private static readonly ClientProfile[] Profiles =
     {
         new("ANDROID", "20.10.38", 3,
@@ -26,40 +28,58 @@ public sealed class YouTubeStreamClient
 
     private static readonly HttpClient Http = CreateClient();
 
-    public async Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken ct = default, AudioQuality quality = AudioQuality.Best)
+    public async Task<string?> ResolveAudioUrlAsync(string videoId, CancellationToken ct = default, AudioQuality quality = AudioQuality.Best) =>
+        (await ResolveAudioAsync(videoId, ct, quality).ConfigureAwait(false))?.Url;
+
+    // Asks every client profile at the same time and keeps the first one whose URL really serves
+    // audio, instead of waiting for each profile to fail in turn. The verification request also
+    // returns the file header, which is reused for the DASH manifest, saving another round trip.
+    public async Task<ResolvedAudio?> ResolveAudioAsync(string videoId, CancellationToken ct = default, AudioQuality quality = AudioQuality.Best)
     {
         if (string.IsNullOrWhiteSpace(videoId))
             return null;
 
-        foreach (var profile in Profiles)
+        using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pending = Profiles.Select(profile => TryProfileAsync(profile, videoId, quality, race.Token)).ToList();
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            string? url;
-            try
+            while (pending.Count > 0)
             {
-                url = await RequestAudioUrlAsync(profile, videoId, ct, quality).ConfigureAwait(false);
+                var finished = await Task.WhenAny(pending).ConfigureAwait(false);
+                pending.Remove(finished);
+                ct.ThrowIfCancellationRequested();
+                if (finished.IsCompletedSuccessfully && finished.Result is { } result)
+                    return result;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (url is null)
-                continue;
-
-            if (await ServesAudioAsync(url, ct).ConfigureAwait(false))
-                return url;
+        }
+        finally
+        {
+            race.Cancel();
         }
 
         return null;
     }
 
-    private static async Task<string?> RequestAudioUrlAsync(ClientProfile profile, string videoId, CancellationToken ct, AudioQuality quality)
+    private static async Task<ResolvedAudio?> TryProfileAsync(ClientProfile profile, string videoId, AudioQuality quality, CancellationToken ct)
+    {
+        try
+        {
+            var picked = await RequestAudioUrlAsync(profile, videoId, ct, quality).ConfigureAwait(false);
+            if (picked is null)
+                return null;
+
+            var probe = await ProbeAudioAsync(picked.Value.Url, ct).ConfigureAwait(false);
+            return probe is null
+                ? null
+                : new ResolvedAudio(picked.Value.Url, probe.Value.Header, probe.Value.TotalBytes, picked.Value.LoudnessDb);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static async Task<(string Url, double? LoudnessDb)?> RequestAudioUrlAsync(ClientProfile profile, string videoId, CancellationToken ct, AudioQuality quality)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint)
         {
@@ -68,7 +88,8 @@ public sealed class YouTubeStreamClient
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
         request.Headers.TryAddWithoutValidation("User-Agent", profile.UserAgent);
-        request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", profile.Id.ToString());
+        if (profile.Id > 0)
+            request.Headers.TryAddWithoutValidation("X-YouTube-Client-Name", profile.Id.ToString());
         request.Headers.TryAddWithoutValidation("X-YouTube-Client-Version", profile.Version);
 
         using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
@@ -77,8 +98,18 @@ public sealed class YouTubeStreamClient
 
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-        return PickAudioUrl(doc.RootElement, quality);
+        return PickAudioUrl(doc.RootElement, quality) is { } url ? (url, ReadLoudness(doc.RootElement)) : null;
     }
+
+    private static double? ReadLoudness(JsonElement root) =>
+        root.TryGetProperty("playerConfig", out var config)
+        && config.TryGetProperty("audioConfig", out var audio)
+        && audio.TryGetProperty("loudnessDb", out var loudness)
+        && loudness.ValueKind == JsonValueKind.Number
+        && loudness.TryGetDouble(out var value)
+        && double.IsFinite(value)
+            ? value
+            : null;
 
     private static string BuildRequestJson(ClientProfile profile, string videoId)
     {
@@ -141,47 +172,57 @@ public sealed class YouTubeStreamClient
         return best;
     }
 
-    private static async Task<bool> ServesAudioAsync(string url, CancellationToken ct)
+    /// <summary>Checks that a stream URL serves the whole file; returns its first bytes and length.</summary>
+    public static async Task<(byte[] Header, long? TotalBytes)?> ProbeAsync(string url, CancellationToken ct)
     {
-        try
+        try { return await ProbeAudioAsync(url, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return null; }
+    }
+
+    private static async Task<(byte[] Header, long? TotalBytes)?> ProbeAudioAsync(string url, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(0, HeaderBytes - 1);
+
+        using var response = await Http
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode
+            || response.Content.Headers.ContentType?.MediaType is not { } media
+            || !(media.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+                 || media.StartsWith("video/", StringComparison.OrdinalIgnoreCase)))
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-
-            using var response = await Http
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode
-                || response.Content.Headers.ContentType?.MediaType is not { } media
-                || !(media.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-                     || media.StartsWith("video/", StringComparison.OrdinalIgnoreCase)))
-            {
-                return false;
-            }
-
-            var header = new byte[12];
-            await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            var read = 0;
-            while (read < header.Length)
-            {
-                var got = await stream.ReadAsync(header.AsMemory(read), ct).ConfigureAwait(false);
-                if (got <= 0)
-                    break;
-                read += got;
-            }
-
-            return read == header.Length
-                && header[4] == (byte)'f' && header[5] == (byte)'t'
-                && header[6] == (byte)'y' && header[7] == (byte)'p';
+            return null;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+
+        // Only a partial response is read whole; a server that ignores Range would send the file.
+        if (response.StatusCode != HttpStatusCode.PartialContent)
+            return null;
+
+        var header = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        if (header.Length < 12
+            || header[4] != (byte)'f' || header[5] != (byte)'t'
+            || header[6] != (byte)'y' || header[7] != (byte)'p')
         {
-            throw;
+            return null;
         }
-        catch
-        {
-            return false;
-        }
+
+        var total = response.Content.Headers.ContentRange?.Length;
+        if (total is > HeaderBytes && !await ServesTailAsync(url, total.Value, ct).ConfigureAwait(false))
+            return null;
+        return (header, total);
+    }
+
+    // Some clients get URLs that only serve the first megabyte without a PO token. Checking the
+    // last bytes catches those straight away instead of stalling a minute into the song.
+    private static async Task<bool> ServesTailAsync(string url, long total, CancellationToken ct)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Range = new RangeHeaderValue(Math.Max(0, total - 1024), total - 1);
+        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        return response.StatusCode == HttpStatusCode.PartialContent;
     }
 
     private static string? GetString(JsonElement element, string property) =>
@@ -198,6 +239,8 @@ public sealed class YouTubeStreamClient
         client.DefaultRequestHeaders.Add("Origin", "https://www.youtube.com");
         return client;
     }
+
+    public sealed record ResolvedAudio(string Url, byte[] Header, long? TotalBytes, double? LoudnessDb);
 
     private sealed record ClientProfile(string Name, string Version, int Id, string UserAgent, string ExtraContextJson);
 }

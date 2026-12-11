@@ -57,6 +57,7 @@ public partial class App : Application
         Services = ConfigureServices();
 
         _ = Task.Run(() => Services.GetRequiredService<IYtDlpService>().PrewarmAsync());
+        _ = Task.Run(PrewarmDecoder);
 
         var settings = Services.GetRequiredService<SettingsService>();
         if (settings.KeepOfflineDays > 0)
@@ -70,6 +71,23 @@ public partial class App : Application
         _ = Services.GetRequiredService<AppUpdateService>().CheckAtStartupAsync();
 
         Services.GetRequiredService<DiscordPresenceService>();
+    }
+
+    // Loads the AAC decoder once at start-up so the first song played does not pay for it.
+    private static void PrewarmDecoder()
+    {
+        try
+        {
+            var sample = Directory.EnumerateFiles(AppPaths.AudioCache, "*.m4a").FirstOrDefault();
+            if (sample is null)
+                return;
+            using var reader = new NAudio.Wave.MediaFoundationReader(sample,
+                new NAudio.Wave.MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
+            reader.Read(new byte[reader.WaveFormat.AverageBytesPerSecond / 10], 0, reader.WaveFormat.AverageBytesPerSecond / 10);
+        }
+        catch
+        {
+        }
     }
 
     private static IServiceProvider ConfigureServices()

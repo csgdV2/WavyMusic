@@ -40,6 +40,9 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
     private MediaSource? _standbySource;
     private Track? _preparedTrack;
     private bool _preparedIsLocal;
+    private bool _preparedProcessed;
+    private bool _sourceProcessed;
+    private bool _switchingToProcessed;
     private string? _preparingId;
 
     private string? _streamingTrackId;
@@ -101,8 +104,39 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
     private void OnAudioSettingChanged(object? sender, string name)
     {
-        if (name is nameof(SettingsService.AudioNormalization) or nameof(SettingsService.EqualizerBands) or nameof(SettingsService.AudioQuality))
+        if (name is nameof(SettingsService.AudioQuality))
+        {
             ClearPreparedNext();
+            return;
+        }
+
+        if (name is not (nameof(SettingsService.AudioNormalization) or nameof(SettingsService.EqualizerBands)))
+            return;
+
+        // Songs already going through Wavy's processing pick up EQ and normalization changes
+        // live. A song that started with plain playback (EQ flat, normalization off) has to be
+        // switched over once, at the same position, for the new settings to be heard.
+        RunOnUi(() =>
+        {
+            if (!_normalizer.IsEnabled)
+                return;
+
+            if (_standbySource is not null && !_preparedProcessed)
+                ClearPrepared();
+
+            if (_source is not null && !_sourceProcessed && CurrentTrack is not null && !_switchingToProcessed)
+            {
+                _switchingToProcessed = true;
+                _ = SwitchToProcessedAsync();
+            }
+        });
+    }
+
+    private async Task SwitchToProcessedAsync()
+    {
+        try { await ApplyAudioSettingsAsync(); }
+        catch { }
+        finally { RunOnUi(() => _switchingToProcessed = false); }
     }
 
     public event EventHandler<Track>? AdvancedGaplessly;
@@ -173,83 +207,26 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
         RunOnUi(() => { ClearPrepared(); ClearSource(); TrackListening(); });
 
-        if (!string.IsNullOrEmpty(localPath) && File.Exists(localPath))
-        {
-            if (_normalizer.IsEnabled)
-            {
-                IsBusy = true;
-                try
-                {
-                    var normalized = await _normalizer.CreateSourceAsync(localPath, token).ConfigureAwait(false);
-                    token.ThrowIfCancellationRequested();
-                    Play(generation, normalized);
-                    return;
-                }
-                catch (OperationCanceledException) { return; }
-                catch {   }
-                finally { RunOnUi(() => { if (generation == _generation) IsBusy = false; }); }
-            }
-            Play(generation, MediaSource.CreateFromUri(new Uri(localPath)));
-            return;
-        }
-
         IsBusy = true;
         try
         {
+            localPath ??= _cache.TryGetLocalPath(track.Id);
+            if (!string.IsNullOrEmpty(localPath) && File.Exists(localPath))
+            {
+                var (localSource, localProcessed) = await CreateLocalSourceAsync(localPath, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                Play(generation, localSource, localProcessed);
+                return;
+            }
+
+            // Stream straight away. With EQ or normalization on, the audio goes through Wavy's
+            // processing while it downloads instead of waiting for the whole file first.
             var stream = await _ytDlp.ResolveStreamAsync(track, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-
-            if (!_normalizer.IsEnabled)
-            {
-                var immediate = await CreateSourceAsync(stream).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                _streamingTrackId = track.Id;
-                Play(generation, immediate);
-                return;
-            }
-
-            if (stream.DashManifest is { Length: > 0 })
-            {
-                if (await _cache.FetchAsync(track, stream.Url, token).ConfigureAwait(false) is null)
-                    await _cache.EnsureCachedFromSourceAsync(track, token).ConfigureAwait(false);
-                if (_cache.TryGetLocalPath(track.Id) is { } downloaded)
-                {
-                    try
-                    {
-                        var normalized = await _normalizer.CreateSourceAsync(downloaded, token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        Play(generation, normalized);
-                        return;
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch {   }
-                }
-            }
-
-            if (stream.DashManifest is null or { Length: 0 }
-                && await _cache.FetchAsync(track, stream.Url, token).ConfigureAwait(false) is { } file)
-            {
-                token.ThrowIfCancellationRequested();
-                if (_normalizer.IsEnabled)
-                {
-                    try
-                    {
-                        var normalized = await _normalizer.CreateSourceAsync(file, token).ConfigureAwait(false);
-                        token.ThrowIfCancellationRequested();
-                        Play(generation, normalized);
-                        return;
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch {   }
-                }
-                Play(generation, MediaSource.CreateFromUri(new Uri(file)));
-                return;
-            }
-
-            var source = await CreateSourceAsync(stream).ConfigureAwait(false);
+            var (source, processed) = await CreateStreamSourceAsync(track, stream, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             _streamingTrackId = track.Id;
-            Play(generation, source);
+            Play(generation, source, processed);
         }
         catch (OperationCanceledException)
         {
@@ -264,6 +241,108 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
             RunOnUi(() => { if (generation == _generation) IsBusy = false; });
         }
+    }
+
+    private readonly SemaphoreSlim _warmGate = new(2, 2);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _warmed = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Looks up and downloads a song the user is likely to play (hovered, or a top search result)
+    /// in the background, so clicking it plays from the cache instantly.
+    /// </summary>
+    public void Warm(Track? track, bool urgent = false)
+    {
+        if (track is null || string.IsNullOrWhiteSpace(track.Id) || CurrentTrack?.Id == track.Id)
+            return;
+        if (_cache.TryGetLocalPath(track.Id) is not null)
+            return;
+        var now = DateTime.UtcNow;
+        if (_warmed.TryGetValue(track.Id, out var started) && now - started < TimeSpan.FromMinutes(10))
+            return;
+        _warmed[track.Id] = now;
+
+        _ = Task.Run(async () =>
+        {
+            if (!urgent)
+                await _warmGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (_cache.TryGetLocalPath(track.Id) is not null)
+                    return;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+                var stream = _ytDlp is YtDlpService service
+                    ? await service.ResolveStreamAsync(track, timeout.Token, background: !urgent).ConfigureAwait(false)
+                    : await _ytDlp.ResolveStreamAsync(track, timeout.Token).ConfigureAwait(false);
+                await DownloadToCacheAsync(track, stream, timeout.Token).ConfigureAwait(false);
+            }
+            catch
+            {
+                _warmed.TryRemove(track.Id, out _);
+            }
+            finally
+            {
+                if (!urgent)
+                    _warmGate.Release();
+            }
+        });
+    }
+
+    private async Task<string> DownloadToCacheAsync(Track track, ResolvedStream stream, CancellationToken token)
+    {
+        if (_cache.TryGetLocalPath(track.Id) is { } existing)
+            return existing;
+        using var download = await ProgressiveHttpStream.OpenAsync(stream.Url, stream.Header, stream.TotalBytes, token).ConfigureAwait(false);
+        try
+        {
+            // Parallel ranged chunks fetch a whole song in well under a second (a single
+            // request is throttled to roughly real time).
+            var bytes = await download.Completion.WaitAsync(TimeSpan.FromSeconds(20), token).ConfigureAwait(false);
+            return await _cache.StoreDownloadedAsync(track, bytes, token).ConfigureAwait(false)
+                   ?? throw new IOException("The song could not be saved to the cache.");
+        }
+        catch
+        {
+            download.Abort();
+            throw;
+        }
+    }
+
+    private async Task<(MediaSource Source, bool Processed)> CreateLocalSourceAsync(string path, CancellationToken token)
+    {
+        if (_normalizer.IsEnabled)
+        {
+            try
+            {
+                await Task.Run(() => CacheService.EnsurePlainMp4(path), token).ConfigureAwait(false);
+                return (await _normalizer.CreateSourceAsync(path, token).ConfigureAwait(false), true);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+        }
+        return (MediaSource.CreateFromUri(new Uri(path)), false);
+    }
+
+    private async Task<(MediaSource Source, bool Processed)> CreateStreamSourceAsync(Track track, ResolvedStream stream, CancellationToken token)
+    {
+        if (_normalizer.IsEnabled)
+        {
+            try
+            {
+                var path = await DownloadToCacheAsync(track, stream, token).ConfigureAwait(false);
+                var source = await _normalizer.CreateSourceAsync(path, token, stream.LoudnessDb).ConfigureAwait(false);
+                return (source, true);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Fall back to plain streaming so the song still plays.
+            }
+        }
+
+        return (await CreateSourceAsync(stream).ConfigureAwait(false), false);
     }
 
     private static async Task<MediaSource> CreateSourceAsync(ResolvedStream stream)
@@ -290,7 +369,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
         return MediaSource.CreateFromUri(new Uri(stream.Url));
     }
 
-    private void Play(int generation, MediaSource source) =>
+    private void Play(int generation, MediaSource source, bool processed) =>
         RunOnUi(() =>
         {
             if (generation != _generation)
@@ -302,6 +381,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
             ClearSource();
             _sawProgress = false;
             _source = source;
+            _sourceProcessed = processed;
             _player.Source = source;
             _player.Play();
         });
@@ -321,6 +401,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
         var previous = _source;
         _source = null;
+        _sourceProcessed = false;
         DisposeLater(previous);
     }
 
@@ -354,42 +435,24 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
             if (local is null)
             {
                 var stream = await _ytDlp.ResolveStreamAsync(track, ct).ConfigureAwait(false);
-                if (_normalizer.IsEnabled && stream.DashManifest is { Length: > 0 })
+                if (_normalizer.IsEnabled)
                 {
-                    local = await _cache.FetchAsync(track, stream.Url, ct).ConfigureAwait(false);
-                    if (local is null)
-                    {
-                        await _cache.EnsureCachedFromSourceAsync(track, ct).ConfigureAwait(false);
-                        local = _cache.TryGetLocalPath(track.Id);
-                    }
-                    if (local is null)
-                    {
-                        Arm(track, await CreateSourceAsync(stream).ConfigureAwait(false), local: false);
-                        return;
-                    }
-                }
-                else
-                {
-                    local = await _cache.FetchAsync(track, stream.Url, ct).ConfigureAwait(false);
+                    // Starts downloading the next song into memory now, so it is ready in time.
+                    var (source, processed) = await CreateStreamSourceAsync(track, stream, ct).ConfigureAwait(false);
+                    Arm(track, source, local: false, processed);
+                    return;
                 }
 
+                local = await _cache.FetchAsync(track, stream.Url, ct).ConfigureAwait(false);
                 if (local is null)
                 {
-                    Arm(track, await CreateSourceAsync(stream).ConfigureAwait(false), local: false);
+                    Arm(track, await CreateSourceAsync(stream).ConfigureAwait(false), local: false, processed: false);
                     return;
                 }
             }
 
-            MediaSource prepared;
-            try
-            {
-                prepared = _normalizer.IsEnabled && File.Exists(local)
-                    ? await _normalizer.CreateSourceAsync(local, ct).ConfigureAwait(false)
-                    : MediaSource.CreateFromUri(new Uri(local));
-            }
-            catch (OperationCanceledException) { throw; }
-            catch { prepared = MediaSource.CreateFromUri(new Uri(local)); }
-            Arm(track, prepared, local: true);
+            var (prepared, preparedProcessed) = await CreateLocalSourceAsync(local, ct).ConfigureAwait(false);
+            Arm(track, prepared, local: true, preparedProcessed);
         }
         catch
         {
@@ -404,7 +467,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
     public void ClearPreparedNext() => RunOnUi(ClearPrepared);
 
-    private void Arm(Track track, MediaSource source, bool local) =>
+    private void Arm(Track track, MediaSource source, bool local, bool processed) =>
         RunOnUi(() =>
         {
             if (_preparedTrack?.Id == track.Id || CurrentTrack?.Id == track.Id)
@@ -417,6 +480,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
 
             _preparedTrack = track;
             _preparedIsLocal = local;
+            _preparedProcessed = processed;
             _standbySource = source;
             _standby.Volume = _player.Volume;
             _standby.IsLoopingEnabled = false;
@@ -428,6 +492,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
         _handoff.Stop();
         _preparedTrack = null;
         _preparedIsLocal = false;
+        _preparedProcessed = false;
 
         var pending = _standbySource;
         _standbySource = null;
@@ -470,6 +535,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
         _player = incoming;
 
         _source = source;
+        _sourceProcessed = _preparedProcessed;
         _standbySource = null;
         _preparedTrack = null;
 
@@ -493,6 +559,7 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
         _sawProgress = false;
         _streamingTrackId = _preparedIsLocal ? null : track.Id;
         _preparedIsLocal = false;
+        _preparedProcessed = false;
 
         _player.Play();
 
@@ -655,9 +722,9 @@ public sealed partial class PlaybackService : ObservableObject, IDisposable
             if (CurrentTrack?.Id != track.Id)
                 return;
 
-            var source = await CreateSourceAsync(stream).ConfigureAwait(false);
+            var (source, processed) = await CreateStreamSourceAsync(track, stream, token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            Play(generation, source);
+            Play(generation, source, processed);
         }
         catch (OperationCanceledException)
         {

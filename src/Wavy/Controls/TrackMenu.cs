@@ -170,7 +170,50 @@ internal static class TrackMenu
     }
 
     public static void SetHoverActionsVisible(object sender, bool visible)
-        => Fade(sender, "RowActions", visible);
+    {
+        Fade(sender, "RowActions", visible);
+        if (visible)
+            WarmHovered(sender);
+        else if (ReferenceEquals(_hovered, sender))
+            _hovered = null;
+    }
+
+    private static object? _hovered;
+    private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _hoverTimer;
+
+    // Hovering a song is a strong sign it is about to be played: fetch it now so the click is instant.
+    public static void WarmHovered(object sender)
+    {
+        try
+        {
+            // Only a pointer that rests on a song for a moment counts, so sweeping the mouse
+            // across a list does not start a lookup for every row.
+            if (sender is not FrameworkElement { DataContext: Track } element)
+                return;
+            _hovered = sender;
+            _hoverTimer ??= CreateHoverTimer(element);
+            _hoverTimer.Stop();
+            _hoverTimer.Start();
+        }
+        catch
+        {
+        }
+    }
+
+    private static Microsoft.UI.Dispatching.DispatcherQueueTimer CreateHoverTimer(FrameworkElement element)
+    {
+        var timer = element.DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(250);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) =>
+        {
+            if (_hovered is FrameworkElement { DataContext: Track track })
+                App.Services.GetService(typeof(PlaybackService)).As<PlaybackService>()?.Warm(track, urgent: true);
+        };
+        return timer;
+    }
+
+    private static T? As<T>(this object? value) where T : class => value as T;
 
     public static void SetHoverPlateVisible(object sender, bool visible)
         => Fade(sender, "HoverPlate", visible);

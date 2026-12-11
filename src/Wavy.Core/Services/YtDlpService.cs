@@ -52,8 +52,25 @@ public sealed partial class YtDlpService : IYtDlpService
     private readonly ConcurrentDictionary<string, Task<ResolvedStream>> _inFlightResolves =
         new(StringComparer.Ordinal);
 
+    // Manifest formats are never used for playback; skipping them saves a request per lookup.
+    private static readonly string[] LookupArgs = { "--extractor-args", "youtube:skip=hls,dash,translated_subs" };
+
+    private readonly YtDlpWarmPool? _pool;
+
+    private static List<string> DefaultLookupArgs(AudioQuality quality)
+    {
+        var args = new List<string>
+        {
+            "-f", Format(quality), "-g", "--no-playlist", "--no-warnings", "--ignore-config", "--force-ipv4",
+            "--socket-timeout", "15",
+        };
+        args.AddRange(LookupArgs);
+        return args;
+    }
+
     public YtDlpService(IProcessRunner runner, IToolLocator locator, string? ffmpegPath = null)
     {
+        _pool = runner is ProcessRunner ? new YtDlpWarmPool() : null;
         _runner = runner;
         _locator = locator;
         _ffmpegPath = ffmpegPath;
@@ -64,7 +81,10 @@ public sealed partial class YtDlpService : IYtDlpService
         try
         {
             var ytDlp = await _locator.GetYtDlpPathAsync(ct).ConfigureAwait(false);
-            await _runner.RunAsync(ytDlp, new[] { "--version" }, ct).ConfigureAwait(false);
+            if (_pool is not null)
+                _pool.Fill(ytDlp, DefaultLookupArgs(QualityProvider()));
+            else
+                await _runner.RunAsync(ytDlp, new[] { "--version" }, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -262,43 +282,66 @@ public sealed partial class YtDlpService : IYtDlpService
         _searchCache[cacheKey] = (DateTimeOffset.UtcNow, tracks);
     }
 
-    public async Task<ResolvedStream> ResolveStreamAsync(Track track, CancellationToken ct = default)
+    public Task<ResolvedStream> ResolveStreamAsync(Track track, CancellationToken ct = default) =>
+        ResolveStreamAsync(track, ct, background: false);
+
+    /// <summary>
+    /// A background lookup (prefetching) never takes the last waiting yt-dlp, so a song the user
+    /// actually clicks always finds one ready.
+    /// </summary>
+    public async Task<ResolvedStream> ResolveStreamAsync(Track track, CancellationToken ct, bool background)
     {
         var quality = QualityProvider();
         var key = $"{quality}:{track.Id}";
         if (TryGetCachedStream(key) is { } cached)
             return cached;
 
-        var resolve = _inFlightResolves.GetOrAdd(key, _ => ResolveAndCacheAsync(track, quality, key, CancellationToken.None));
+        var resolve = _inFlightResolves.GetOrAdd(key, _ => ResolveAndCacheAsync(track, quality, key, CancellationToken.None, background));
         return await resolve.WaitAsync(ct).ConfigureAwait(false);
     }
 
-    private async Task<ResolvedStream> ResolveAndCacheAsync(Track track, AudioQuality quality, string key, CancellationToken ct)
+    private async Task<ResolvedStream> ResolveAndCacheAsync(Track track, AudioQuality quality, string key, CancellationToken ct, bool background = false)
     {
         try
         {
+            // Ask YouTube directly and through yt-dlp at the same time and use whichever answers
+            // first with a working URL, instead of waiting for one before starting the other.
+            using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var fastTask = TryFastAsync(race.Token);
+            var slowTask = ResolveCheckedAsync(track, race.Token, quality, background);
 
-            string? url = null;
+            if (await fastTask.ConfigureAwait(false) is { } fast)
+            {
+                race.Cancel();
+                _ = slowTask.ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+                var manifest = _dashManifest.TryBuild(fast.Url, fast.Header, fast.TotalBytes)
+                               ?? await BuildManifestAsync(fast.Url, ct).ConfigureAwait(false);
+                return Cache(key, fast.Url, manifest, fast.Header, fast.TotalBytes, fast.LoudnessDb);
+            }
+
+            var (url, header, total) = await slowTask.ConfigureAwait(false);
+            var built = header is not null ? _dashManifest.TryBuild(url, header, total) : null;
+            return Cache(key, url, built ?? await BuildManifestAsync(url, ct).ConfigureAwait(false), header, total);
+        }
+        finally
+        {
+            _inFlightResolves.TryRemove(key, out _);
+        }
+
+        async Task<YouTubeStreamClient.ResolvedAudio?> TryFastAsync(CancellationToken token)
+        {
             try
             {
-                url = await _fastStream.ResolveAudioUrlAsync(track.Id, ct, quality).ConfigureAwait(false);
+                return await _fastStream.ResolveAudioAsync(track.Id, token, quality).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 throw;
             }
             catch
             {
-
+                return null;
             }
-
-            url ??= await ResolveWithYtDlpAsync(track, ct, quality).ConfigureAwait(false);
-
-            return Cache(key, url, await BuildManifestAsync(url, ct).ConfigureAwait(false));
-        }
-        finally
-        {
-            _inFlightResolves.TryRemove(key, out _);
         }
     }
 
@@ -327,22 +370,43 @@ public sealed partial class YtDlpService : IYtDlpService
         }
     }
 
-    private ResolvedStream Cache(string trackId, string url, string? dashManifest)
+    private ResolvedStream Cache(string trackId, string url, string? dashManifest,
+        byte[]? header = null, long? totalBytes = null, double? loudnessDb = null)
     {
         var stream = new ResolvedStream
         {
             Url = url,
             ExpiresAtUtc = ParseExpiry(url),
             DashManifest = dashManifest,
+            Header = header,
+            TotalBytes = totalBytes,
+            LoudnessDb = loudnessDb,
         };
         _streamCache[trackId] = (stream, DateTimeOffset.UtcNow);
         return stream;
     }
 
-    private async Task<string> ResolveWithYtDlpAsync(Track track, CancellationToken ct, AudioQuality quality)
+    // yt-dlp occasionally returns a URL that YouTube refuses past the first megabyte. Check the
+    // start and the end of the file (two tiny requests) and look the song up again if needed.
+    private async Task<(string Url, byte[]? Header, long? Total)> ResolveCheckedAsync(
+        Track track, CancellationToken ct, AudioQuality quality, bool background)
     {
-        return await TryResolveAsync(StreamPlayerClient, ct).ConfigureAwait(false)
-            ?? await TryResolveAsync(null, ct).ConfigureAwait(false)
+        string? url = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            url = await ResolveWithYtDlpAsync(track, ct, quality, background).ConfigureAwait(false);
+            if (await YouTubeStreamClient.ProbeAsync(url, ct).ConfigureAwait(false) is { } probe)
+                return (url, probe.Header, probe.TotalBytes);
+        }
+        return (url!, null, null);
+    }
+
+    private async Task<string> ResolveWithYtDlpAsync(Track track, CancellationToken ct, AudioQuality quality, bool background = false)
+    {
+        // yt-dlp picks a working client by itself; the forced Android client now needs a PO token
+        // and wastes seconds failing, so it is only tried last.
+        return await TryResolveAsync(null, ct).ConfigureAwait(false)
+            ?? await TryResolveAsync(StreamPlayerClient, ct).ConfigureAwait(false)
             ?? throw new YtDlpException($"yt-dlp returned no stream URL for '{track.Title}'.");
 
         async Task<string?> TryResolveAsync(string? playerClient, CancellationToken token)
@@ -364,15 +428,25 @@ public sealed partial class YtDlpService : IYtDlpService
                 args.Add("--extractor-args");
                 args.Add($"youtube:player_client={playerClient}");
             }
-
-            args.Add(track.SourceUrl);
+            else
+            {
+                args.AddRange(LookupArgs);
+            }
 
             var ytDlp = await _locator.GetYtDlpPathAsync(token).ConfigureAwait(false);
+            if (playerClient is null && _pool is not null)
+            {
+                // A yt-dlp that was started in advance skips its ~2 s start-up.
+                var (ok, stdout) = await _pool.ResolveAsync(ytDlp, args, track.SourceUrl, token, keepOne: background).ConfigureAwait(false);
+                return ok ? FirstNonEmptyLine(stdout) : null;
+            }
+
+            args.Add(track.SourceUrl);
             var result = await _runner.RunAsync(ytDlp, args, token).ConfigureAwait(false);
 
             if (!result.Success)
             {
-                if (playerClient is null)
+                if (playerClient is not null)
                     throw new YtDlpException($"Could not resolve '{track.Title}' (exit {result.ExitCode}): {Truncate(result.StdErr)}");
                 return null;
             }
@@ -415,7 +489,6 @@ public sealed partial class YtDlpService : IYtDlpService
         args.Add("--ignore-config");
         args.Add("--force-ipv4");
 
-        args.Add("--extractor-args"); args.Add($"youtube:player_client={StreamPlayerClient}");
 
         args.Add("--concurrent-fragments"); args.Add("4");
 

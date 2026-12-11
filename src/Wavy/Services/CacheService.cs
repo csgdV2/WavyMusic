@@ -254,6 +254,58 @@ public sealed class CacheService
         finally { gate.Release(); }
     }
 
+    // Saves audio that playback already downloaded, so replaying the song needs no network.
+    public async Task<string?> StoreDownloadedAsync(Track track, byte[] data, CancellationToken ct = default)
+    {
+        if (data.Length < 1024)
+            return null;
+
+        var gate = _fetchGates.GetOrAdd(track.Id, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        var temp = Path.Combine(_cacheDir, track.Id + ".partial");
+        try
+        {
+            if (TryGetLocalPath(track.Id) is { } already) return already;
+            Directory.CreateDirectory(_cacheDir);
+            // YouTube sends fragmented MP4, which Wavy's EQ decoder cannot read; store a plain MP4.
+            data = Mp4Defragmenter.Defragment(data) ?? data;
+            await File.WriteAllBytesAsync(temp, data, ct).ConfigureAwait(false);
+            var destination = Path.Combine(_cacheDir, CacheFileStem(track) + ".m4a");
+            File.Move(temp, destination, overwrite: true);
+            Register(track, destination);
+            return destination;
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            if (File.Exists(temp))
+                TryDelete(temp);
+            gate.Release();
+        }
+    }
+
+    // Songs cached by earlier versions are fragmented MP4; convert them in place before decoding.
+    public static void EnsurePlainMp4(string path)
+    {
+        try
+        {
+            if (!path.EndsWith(".m4a", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+                return;
+            var bytes = File.ReadAllBytes(path);
+            if (!Mp4Defragmenter.IsFragmented(bytes) || Mp4Defragmenter.Defragment(bytes) is not { } plain)
+                return;
+            var temp = path + ".plain";
+            File.WriteAllBytes(temp, plain);
+            File.Move(temp, path, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
     private async Task<string?> FetchCoreAsync(Track track, string url, CancellationToken ct)
     {
         var temp = Path.Combine(_cacheDir, track.Id + ".partial");
@@ -261,14 +313,12 @@ public sealed class CacheService
         {
             Directory.CreateDirectory(_cacheDir);
 
-            using var response = await Http
-                .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct)
-                .ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-                return null;
-
-            await using (var file = File.Create(temp))
-                await response.Content.CopyToAsync(file, ct).ConfigureAwait(false);
+            // One plain request is throttled by YouTube to roughly playback speed; parallel ranged
+            // chunks fetch the whole song in well under a second. Stored as a plain MP4 so the
+            // EQ decoder can read it.
+            using var download = await ProgressiveHttpStream.OpenAsync(url, null, null, ct).ConfigureAwait(false);
+            var bytes = await download.Completion.WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(temp, Mp4Defragmenter.Defragment(bytes) ?? bytes, ct).ConfigureAwait(false);
 
             if (new FileInfo(temp).Length < 1024)
                 return null;

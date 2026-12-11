@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using NAudio.Wave;
-using NAudio.Wave.SampleProviders;
 using NAudio.Dsp;
 using System.Globalization;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -9,6 +8,9 @@ using Windows.Media.MediaProperties;
 
 namespace Wavy.Services;
 
+// Plays audio through Wavy's own processing: the ten-band equalizer and loudness normalization.
+// Both are applied live, so moving an EQ slider or toggling normalization changes the song that is
+// already playing. Loudness is measured in the background and never delays the start of a song.
 public sealed class LoudnessNormalizationService
 {
     private readonly SettingsService _settings;
@@ -21,76 +23,221 @@ public sealed class LoudnessNormalizationService
     public bool IsEnabled => _settings.AudioNormalization || _settings.EqualizerBands.Any(x => Math.Abs(x) > 0.01);
     public const double TargetLufs = -16.0;
 
+    // YouTube's loudness figures are relative to this level.
+    private const double YouTubeReferenceLufs = -14.0;
+
     private static readonly ConcurrentDictionary<string, LoudnessResult> Measurements = new(StringComparer.OrdinalIgnoreCase);
 
-    public async Task<MediaSource> CreateSourceAsync(string sourcePath, CancellationToken ct = default)
+    /// <summary>Plays a local file. Starts straight away, using a saved measurement when there is one.</summary>
+    public async Task<MediaSource> CreateSourceAsync(string sourcePath, CancellationToken ct = default, double? youTubeLoudnessDb = null)
     {
-        var audio = await OpenAudioAsync(sourcePath, ct).ConfigureAwait(false);
+        var audio = await OpenAudioAsync(sourcePath, waitForAnalysis: false, ct).ConfigureAwait(false);
+        if (youTubeLoudnessDb is { } db)
+            audio.SetEstimate(YouTubeReferenceLufs + db);
         try { return CreatePlaybackSource(audio); }
         catch { audio.Dispose(); throw; }
     }
 
-    internal async Task<PlaybackAudio> OpenAudioAsync(string sourcePath, CancellationToken ct = default)
+    internal Task<PlaybackAudio> OpenAudioAsync(string sourcePath, CancellationToken ct = default) =>
+        OpenAudioAsync(sourcePath, waitForAnalysis: true, ct);
+
+    internal async Task<PlaybackAudio> OpenAudioAsync(string sourcePath, bool waitForAnalysis, CancellationToken ct)
     {
-        var bands = _settings.EqualizerBands.ToArray();
-        var normalize = _settings.AudioNormalization;
-        var file = new FileInfo(sourcePath);
-        var signature = "v1:" + sourcePath + ":" + file.LastWriteTimeUtc.Ticks + ":" + file.Length + ":" +
-            string.Join(",", bands.Select(x => x.ToString("R", CultureInfo.InvariantCulture)));
-        if (!Measurements.TryGetValue(signature, out var loudness))
-        {
-            if (_cache?.GetAudioAnalysis(sourcePath, signature) is { } saved)
-                loudness = new LoudnessResult(saved.IntegratedLufs, saved.Peak);
-            else
-            {
-                loudness = await Task.Run(() => Measure(sourcePath, bands, ct), ct).ConfigureAwait(false);
-                ct.ThrowIfCancellationRequested();
-                _cache?.SaveAudioAnalysis(sourcePath, signature, loudness.IntegratedLufs, loudness.Peak);
-            }
-            Measurements[signature] = loudness;
-        }
-        var desiredGain = normalize ? Math.Clamp(TargetLufs - loudness.IntegratedLufs, -24.0, 18.0) : 0;
-        var peakGain = loudness.Peak > 0 ? -2.0 - 20 * Math.Log10(loudness.Peak) : 0;
-        var gain = (float)Math.Pow(10, Math.Min(desiredGain, peakGain) / 20.0);
         ct.ThrowIfCancellationRequested();
-        return new PlaybackAudio(sourcePath, bands, gain);
+        LoudnessResult? loudness = TryGetSavedLoudness(sourcePath);
+
+        if (loudness is null && waitForAnalysis && _settings.AudioNormalization)
+            loudness = await MeasureCachedAsync(sourcePath, ct).ConfigureAwait(false);
+        else if (loudness is null && _settings.AudioNormalization)
+        {
+            // Measure before the first sample plays so the level never jumps mid-song.
+            try { loudness = await MeasureCachedAsync(sourcePath, ct, quick: true).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch { }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        var audio = new PlaybackAudio(
+            new MediaFoundationReader(sourcePath, new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true }),
+            null, this, null);
+        if (loudness is { } known)
+            audio.SetLoudness(known, immediate: true);
+        else
+            _ = Task.Run(async () =>
+            {
+                try { audio.SetLoudness(await MeasureCachedAsync(sourcePath, CancellationToken.None, quick: true).ConfigureAwait(false)); }
+                catch { }
+            });
+        return audio;
+    }
+
+    private static string Signature(string path)
+    {
+        var file = new FileInfo(path);
+        return "v2:" + path + ":" + file.LastWriteTimeUtc.Ticks + ":" + file.Length;
+    }
+
+    private LoudnessResult? TryGetSavedLoudness(string path)
+    {
+        try
+        {
+            var signature = Signature(path);
+            if (Measurements.TryGetValue(signature, out var known))
+                return known;
+            if (_cache?.GetAudioAnalysis(path, signature) is { } saved)
+            {
+                var result = new LoudnessResult(saved.IntegratedLufs, saved.Peak);
+                Measurements[signature] = result;
+                return result;
+            }
+        }
+        catch
+        {
+        }
+        return null;
+    }
+
+    private async Task<LoudnessResult> MeasureCachedAsync(string path, CancellationToken ct, bool quick = false)
+    {
+        if (TryGetSavedLoudness(path) is { } known)
+            return known;
+
+        var signature = Signature(path);
+        var loudness = await Task.Run(() => Measure(path, ct, quick), ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        _cache?.SaveAudioAnalysis(path, signature, loudness.IntegratedLufs, loudness.Peak);
+        Measurements[signature] = loudness;
+        return loudness;
     }
 
     internal sealed class PlaybackAudio : ISampleProvider, IDisposable
     {
-        private readonly MediaFoundationReader _reader;
-        private readonly double[] _bands;
-        private readonly float _gain;
-        private EqualizerSampleProvider _samples;
-        private long _framePosition;
-        public WaveFormat WaveFormat => _samples.WaveFormat;
-        public TimeSpan Duration => _reader.TotalTime;
-        public TimeSpan Position => TimeSpan.FromSeconds((double)_framePosition / WaveFormat.SampleRate);
+        private const float LimiterThreshold = 0.95f;
 
-        public PlaybackAudio(string path, double[] bands, float gain)
+        private readonly MediaFoundationReader _reader;
+        private readonly ISampleProvider _source;
+        private readonly IDisposable? _owner;
+        private readonly LoudnessNormalizationService _service;
+        private readonly LiveEqualizer _equalizer;
+        private readonly TimeSpan _duration;
+        private readonly float _rampStep;
+        private long _framePosition;
+        private float _gain = float.NaN;
+        private LoudnessResult? _loudness;
+        private double? _estimateLufs;
+        private int _disposed;
+
+        public WaveFormat WaveFormat => _source.WaveFormat;
+        public TimeSpan Duration => _duration;
+        public TimeSpan Position => TimeSpan.FromSeconds((double)Interlocked.Read(ref _framePosition) / WaveFormat.SampleRate);
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public PlaybackAudio(MediaFoundationReader reader, IDisposable? owner, LoudnessNormalizationService service, TimeSpan? fallbackDuration)
         {
-            _reader = new MediaFoundationReader(path, new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
-            _bands = bands;
-            _gain = gain;
-            _samples = new EqualizerSampleProvider(_reader.ToSampleProvider(), bands);
+            _reader = reader;
+            _owner = owner;
+            _service = service;
+            _source = reader.ToSampleProvider();
+            _equalizer = new LiveEqualizer(_source.WaveFormat.SampleRate, _source.WaveFormat.Channels, service._settings.EqualizerBands);
+            _duration = reader.TotalTime > TimeSpan.Zero ? reader.TotalTime : fallbackDuration ?? TimeSpan.Zero;
+            // Gain changes glide (time constant ~150 ms) instead of jumping.
+            _rampStep = 1f / (0.15f * _source.WaveFormat.SampleRate);
+        }
+
+        public void SetEstimate(double integratedLufs)
+        {
+            if (_loudness is null)
+                _estimateLufs = integratedLufs;
+        }
+
+        public void SetLoudness(LoudnessResult loudness, bool immediate = false)
+        {
+            _loudness = loudness;
+            if (immediate)
+                _gain = TargetGain();
+        }
+
+        private float TargetGain()
+        {
+            if (!_service._settings.AudioNormalization)
+                return 1f;
+
+            if (_loudness is { } measured)
+            {
+                var desired = Math.Clamp(TargetLufs - measured.IntegratedLufs, -24.0, 18.0);
+                var peakRoom = measured.Peak > 0 ? -2.0 - 20 * Math.Log10(measured.Peak) : 0;
+                return (float)Math.Pow(10, Math.Min(desired, peakRoom) / 20.0);
+            }
+
+            // Before the measurement is ready only turn loud songs down, never boost.
+            if (_estimateLufs is { } estimate)
+                return (float)Math.Pow(10, Math.Clamp(TargetLufs - estimate, -24.0, 0) / 20.0);
+
+            return 1f;
         }
 
         public void Seek(TimeSpan position)
         {
             _reader.CurrentTime = position;
-            _samples = new EqualizerSampleProvider(_reader.ToSampleProvider(), _bands);
-            _framePosition = _reader.Position / _reader.WaveFormat.BlockAlign;
+            _equalizer.Reset();
+            Interlocked.Exchange(ref _framePosition, _reader.Position / _reader.WaveFormat.BlockAlign);
         }
 
         public int Read(float[] buffer, int offset, int count)
         {
-            var read = _samples.Read(buffer, offset, count);
-            for (var i = offset; i < offset + read; i++) buffer[i] *= _gain;
-            _framePosition += read / WaveFormat.Channels;
+            var read = _source.Read(buffer, offset, count);
+            if (read <= 0)
+                return read;
+
+            _equalizer.Update(_service._settings.EqualizerBands);
+            _equalizer.Process(buffer, offset, read);
+
+            var target = TargetGain();
+            if (float.IsNaN(_gain))
+                _gain = target;
+
+            var channels = WaveFormat.Channels;
+            var gain = _gain;
+            for (var i = offset; i < offset + read; i++)
+            {
+                if ((i - offset) % channels == 0 && gain != target)
+                {
+                    // Move a small fraction of the remaining distance every frame.
+                    var delta = target - gain;
+                    gain = Math.Abs(delta) < 1e-5f ? target : gain + delta * _rampStep;
+                }
+
+                var value = buffer[i] * gain;
+                var magnitude = Math.Abs(value);
+                if (magnitude > LimiterThreshold)
+                {
+                    // Soft limiter: EQ boosts can push peaks past full scale, so round them off
+                    // smoothly instead of letting them clip.
+                    var over = (magnitude - LimiterThreshold) / (1f - LimiterThreshold);
+                    value = Math.Sign(value) * (LimiterThreshold + (1f - LimiterThreshold) * MathF.Tanh(over));
+                }
+                buffer[i] = value;
+            }
+            _gain = gain;
+
+            Interlocked.Add(ref _framePosition, read / channels);
             return read;
         }
 
-        public void Dispose() => _reader.Dispose();
+        /// <summary>Unblocks a read that is waiting for network data so the source can close.</summary>
+        public void Abort()
+        {
+            if (_owner is Wavy.Core.Services.ProgressiveHttpStream progressive)
+                progressive.Abort();
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+            try { _reader.Dispose(); } catch { }
+            try { _owner?.Dispose(); } catch { }
+        }
     }
 
     private static MediaSource CreatePlaybackSource(PlaybackAudio audio)
@@ -110,38 +257,52 @@ public sealed class LoudnessNormalizationService
         var buffer = new float[Math.Max(1, rate / 50) * channels];
         stream.Starting += (_, args) =>
         {
-            try
+            var request = args.Request;
+            var deferral = request.GetDeferral();
+            Task.Run(() =>
             {
-                lock (gate)
+                try
                 {
-                    if (closed) return;
-                    if (args.Request.StartPosition is { } position) audio.Seek(position);
-                    args.Request.SetActualStartPosition(audio.Position);
+                    lock (gate)
+                    {
+                        if (closed) return;
+                        if (request.StartPosition is { } position) audio.Seek(position);
+                        request.SetActualStartPosition(audio.Position);
+                    }
                 }
-            }
-            catch { stream.NotifyError(MediaStreamSourceErrorStatus.Other); }
+                catch { try { stream.NotifyError(MediaStreamSourceErrorStatus.Other); } catch { } }
+                finally { deferral.Complete(); }
+            });
         };
         stream.SampleRequested += (_, args) =>
         {
-            try
+            // Reading may wait for audio that is still downloading, so it runs off the media thread.
+            var request = args.Request;
+            var deferral = request.GetDeferral();
+            Task.Run(() =>
             {
-                lock (gate)
+                try
                 {
-                    if (closed) return;
-                    var start = audio.Position;
-                    var read = audio.Read(buffer, 0, buffer.Length);
-                    if (read == 0) return;
-                    var bytes = new byte[read * sizeof(float)];
-                    Buffer.BlockCopy(buffer, 0, bytes, 0, bytes.Length);
-                    var sample = MediaStreamSample.CreateFromBuffer(bytes.AsBuffer(), start);
-                    sample.Duration = audio.Position - start;
-                    args.Request.Sample = sample;
+                    lock (gate)
+                    {
+                        if (closed) return;
+                        var start = audio.Position;
+                        var read = audio.Read(buffer, 0, buffer.Length);
+                        if (read == 0) return;
+                        var bytes = new byte[read * sizeof(float)];
+                        Buffer.BlockCopy(buffer, 0, bytes, 0, bytes.Length);
+                        var sample = MediaStreamSample.CreateFromBuffer(bytes.AsBuffer(), start);
+                        sample.Duration = audio.Position - start;
+                        request.Sample = sample;
+                    }
                 }
-            }
-            catch { stream.NotifyError(MediaStreamSourceErrorStatus.Other); }
+                catch { try { stream.NotifyError(MediaStreamSourceErrorStatus.Other); } catch { } }
+                finally { deferral.Complete(); }
+            });
         };
         stream.Closed += (_, _) =>
         {
+            audio.Abort();
             lock (gate)
             {
                 if (closed) return;
@@ -152,10 +313,10 @@ public sealed class LoudnessNormalizationService
         return MediaSource.CreateFromMediaStreamSource(stream);
     }
 
-    private static LoudnessResult Measure(string path, double[] bands, CancellationToken ct)
+    private static LoudnessResult Measure(string path, CancellationToken ct, bool quick = false)
     {
         using var reader = new MediaFoundationReader(path, new MediaFoundationReader.MediaFoundationReaderSettings { RequestFloatOutput = true });
-        var samples = new EqualizerSampleProvider(reader.ToSampleProvider(), bands);
+        var samples = reader.ToSampleProvider();
         var channels = samples.WaveFormat.Channels;
         var rate = samples.WaveFormat.SampleRate;
         var blockSamples = Math.Max(1, (int)(rate * 0.4));
@@ -170,11 +331,30 @@ public sealed class LoudnessNormalizationService
         var rollingEnergy = 0.0;
         var peak = 0.0;
 
-        while (true)
+        // Quick mode listens to eight 4-second slices spread over the song (~0.15 s of work)
+        // instead of decoding all of it, so leveling is right from the first second.
+        var total = reader.TotalTime;
+        var segments = quick && total > TimeSpan.FromSeconds(48)
+            ? Enumerable.Range(0, 8).Select(i => (Start: TimeSpan.FromTicks((long)(total.Ticks * (0.06 + 0.11 * i))), Frames: (long)rate * 4)).ToList()
+            : new List<(TimeSpan Start, long Frames)> { (TimeSpan.Zero, long.MaxValue) };
+
+        foreach (var segment in segments)
+        {
+        if (segment.Start > TimeSpan.Zero)
+        {
+            reader.CurrentTime = segment.Start;
+            filters = Enumerable.Range(0, channels).Select(_ => new KWeightingFilter(rate)).ToArray();
+            Array.Clear(ring);
+            ringIndex = 0; windowFrames = 0; hopFrames = 0; rollingEnergy = 0;
+        }
+        var framesLeft = segment.Frames;
+        while (framesLeft > 0)
         {
             ct.ThrowIfCancellationRequested();
-            var read = samples.Read(frame, 0, frame.Length);
+            var want = framesLeft >= frame.Length ? frame.Length : (int)Math.Min(frame.Length, framesLeft * channels);
+            var read = samples.Read(frame, 0, want);
             if (read == 0) break;
+            framesLeft -= read / channels;
             for (var i = 0; i + channels <= read; i += channels)
             {
                 var frameEnergy = 0.0;
@@ -202,6 +382,7 @@ public sealed class LoudnessNormalizationService
                 }
             }
         }
+        }
 
         if (blockEnergy.Count == 0)
             throw new InvalidDataException("The track has no measurable audio samples.");
@@ -217,7 +398,7 @@ public sealed class LoudnessNormalizationService
         return new LoudnessResult(-0.691 + 10 * Math.Log10(energySum), peak);
     }
 
-    private readonly record struct LoudnessResult(double IntegratedLufs, double Peak);
+    internal readonly record struct LoudnessResult(double IntegratedLufs, double Peak);
 
     private sealed class KWeightingFilter
     {
@@ -269,30 +450,82 @@ public sealed class LoudnessNormalizationService
         }
     }
 
-    private sealed class EqualizerSampleProvider : ISampleProvider
+    // Ten peaking filters per channel whose gains follow the settings while the song plays.
+    private sealed class LiveEqualizer
     {
         private static readonly float[] Frequencies = { 32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 };
-        private readonly ISampleProvider _source;
-        private readonly BiQuadFilter[][] _filters;
-        private int _channel;
-        public EqualizerSampleProvider(ISampleProvider source, double[] bands)
+        private const float Q = 1.4f;
+
+        private readonly int _sampleRate;
+        private readonly int _channels;
+        private readonly double[] _bands = new double[Frequencies.Length];
+        private BiQuadFilter[][] _filters = Array.Empty<BiQuadFilter[]>();
+        private int[] _active = Array.Empty<int>();
+
+        public LiveEqualizer(int sampleRate, int channels, double[] bands)
         {
-            _source = source;
-            _filters = Enumerable.Range(0, source.WaveFormat.Channels).Select(_ =>
-                Frequencies.Select((frequency, i) => (frequency, i))
-                    .Where(x => x.frequency < source.WaveFormat.SampleRate / 2f && Math.Abs(bands[x.i]) > 0.01)
-                    .Select(x => BiQuadFilter.PeakingEQ(source.WaveFormat.SampleRate, x.frequency, 1.4f, (float)bands[x.i])).ToArray()).ToArray();
+            _sampleRate = sampleRate;
+            _channels = Math.Max(1, channels);
+            Build(bands);
         }
-        public WaveFormat WaveFormat => _source.WaveFormat;
-        public int Read(float[] buffer, int offset, int count)
+
+        private bool Usable(int band) => Frequencies[band] < _sampleRate / 2f;
+
+        private void Build(double[] bands)
         {
-            var read = _source.Read(buffer, offset, count);
-            for (var i = offset; i < offset + read; i++)
+            for (var i = 0; i < _bands.Length; i++)
+                _bands[i] = i < bands.Length ? bands[i] : 0;
+
+            _filters = Enumerable.Range(0, _channels)
+                .Select(_ => Frequencies.Select((f, i) => BiQuadFilter.PeakingEQ(_sampleRate, Usable(i) ? f : _sampleRate / 4f, Q, (float)_bands[i])).ToArray())
+                .ToArray();
+            _active = Enumerable.Range(0, _bands.Length).Where(i => Usable(i) && Math.Abs(_bands[i]) > 0.01).ToArray();
+        }
+
+        public void Update(double[] bands)
+        {
+            var changed = false;
+            for (var i = 0; i < _bands.Length; i++)
             {
-                foreach (var filter in _filters[_channel]) buffer[i] = filter.Transform(buffer[i]);
-                _channel = (_channel + 1) % WaveFormat.Channels;
+                var value = i < bands.Length ? bands[i] : 0;
+                if (Math.Abs(value - _bands[i]) < 1e-9 || !Usable(i))
+                    continue;
+
+                var wasActive = Math.Abs(_bands[i]) > 0.01;
+                _bands[i] = value;
+                foreach (var channel in _filters)
+                {
+                    if (wasActive)
+                        channel[i].SetPeakingEq(_sampleRate, Frequencies[i], Q, (float)value);
+                    else
+                        channel[i] = BiQuadFilter.PeakingEQ(_sampleRate, Frequencies[i], Q, (float)value);
+                }
+                changed = true;
             }
-            return read;
+
+            if (changed)
+                _active = Enumerable.Range(0, _bands.Length).Where(i => Usable(i) && Math.Abs(_bands[i]) > 0.01).ToArray();
+        }
+
+        public void Reset() => Build(_bands.ToArray());
+
+        public void Process(float[] buffer, int offset, int count)
+        {
+            var active = _active;
+            if (active.Length == 0)
+                return;
+
+            var channel = 0;
+            for (var i = offset; i < offset + count; i++)
+            {
+                var filters = _filters[channel];
+                var value = buffer[i];
+                foreach (var band in active)
+                    value = filters[band].Transform(value);
+                buffer[i] = value;
+                if (++channel == _channels)
+                    channel = 0;
+            }
         }
     }
 }
